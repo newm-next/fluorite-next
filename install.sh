@@ -107,8 +107,15 @@ if [ ! -e "$CONF/wayland.conf" ]; then
     layout=$(x11 Layout) variant=$(x11 Variant)
     case $layout in '(unset)'|'') layout=us variant='' ;; esac
     sed "s/@LAYOUT@/$layout/; s/@VARIANT@/$variant/" "$SRC/wayland.conf" > "$CONF/wayland.conf"
+    if [ -e "$HOME/.Xresources" ]; then
+        # those are taken from there instead
+        sed -i '/^# Instead of ~\/.Xresources/d; /^colors {/,/^}/d; /^layout {/,/^}/d; /^border {/,/^}/ { /^\t\(width\|focused\|unfocused\)\t/d }' "$CONF/wayland.conf"
+    fi
     step "New configuration: $CONF/wayland.conf (keyboard: $layout $variant)"
 fi
+
+# Colors, borders and gaps of the X11 version, unless there are some already
+if [ -e "$HOME/.Xresources" ]; then step "Colors and gaps of the X11 version: $("$BIN/fluorite-wayland" --import-xresources)"; fi
 
 if [ -n "$ADD_SESSION" ]; then
     file=$DATA/fluorite.desktop

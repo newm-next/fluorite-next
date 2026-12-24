@@ -7,6 +7,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from .conf import CASCADE, DWM, CENTERED, STACKED, SCROLLING, Theme
+from .wall import Wall
 
 
 def div(a: int, b: int) -> int:
@@ -30,9 +31,25 @@ class Window:
         self.can_sw = can_swallow
         # The view swallowed by this one
         self.sw: Any = None
-        # Scrolling layout: Width in percent, and whether the next one is in the same column
-        self.swp = 50
-        self.stk_blw = False
+
+        # Scrolling layout, see wall.py: Place and size in tiles, None if it has not got one yet
+        self.gi: Optional[float] = None
+        self.gj = 0.
+        self.gw = self.gh = 1.
+        # While it is resized: the size its contents have got
+        self.size_origin: Optional[tuple[float, float]] = None
+        # Which one, position in there and how many there are. The index is about what is on top
+        self.stack = (-1, 0, 1)
+        self.stack_index = 0
+        # Floating windows: Where on the wall, and what had been wx, wy by then
+        self.fi: Optional[float] = None
+        self.fj = 0.
+        self.float_at = (0, 0)
+        # What is displayed, border included, if that is not just wx, wy, ww, wh. scale is about the contents
+        self.box: Optional[tuple[float, float, float, float]] = None
+        self.scale = 1.
+        # By fingers
+        self.held = False
 
     def copy(self) -> Window:
         res = Window(self.w)
@@ -62,6 +79,7 @@ class Workspace:
         self.fs = False
         self.floating_hidden = False
         self.mo = mo
+        self.wall = Wall(self)
 
     def windows(self) -> list[Window]:
         return self.tiled + self.floating
@@ -74,6 +92,7 @@ def usable(m: Monitor, t: Theme) -> tuple[int, int, int, int]:
 
 def _place(w: Window, x: int, y: int, width: int, height: int) -> None:
     w.wx, w.wy, w.ww, w.wh = x, y, width, height
+    w.box, w.scale = None, 1.
 
 
 def _stacked(ws: Workspace, m: Monitor, t: Theme) -> list[Window]:
@@ -147,107 +166,6 @@ def _cascade(ws: Workspace, m: Monitor, t: Theme) -> list[Window]:
     return raised + [ws.tiled[0]]
 
 
-"""
-Scrolling: Columns are consecutive windows, tied together by stk_blw
-"""
-def col_start(l: list[Window], i: int) -> int:
-    while i > 0 and l[i - 1].stk_blw:
-        i -= 1
-    return i
-
-
-def col_end(l: list[Window], i: int) -> int:
-    while l[i].stk_blw and i < len(l) - 1:
-        i += 1
-    return i
-
-
-def columns(l: list[Window]) -> list[tuple[int, int]]:
-    res, i = [], 0
-    while i < len(l):
-        e = col_end(l, i)
-        res += [(i, e)]
-        i = e + 1
-    return res
-
-
-def focused_index(l: list[Window]) -> Optional[int]:
-    found = [i for i, w in enumerate(l) if w.fc]
-    return found[-1] if found else None
-
-
-def _scrolling(ws: Workspace, m: Monitor, t: Theme) -> list[Window]:
-    l = ws.tiled
-    igp, ogp, bw = t.inner_gaps, t.outer_gaps, t.border_width
-    avail_w = m.w - m.sl - m.sr - 2 * ogp
-    usable_y = m.y + m.st + ogp
-    usable_h = m.h - m.st - m.sb - 2 * ogp
-
-    cols = columns(l)
-    f = focused_index(l)
-    f = 0 if f is None else f
-    fcol = next(i for i, (s, e) in enumerate(cols) if s <= f <= e)
-    fs = l[cols[fcol][0]]
-
-    apply_peek = len(cols) > 2 or (len(cols) == 2 and any(l[s].swp == 100 for s, _ in cols))
-    peek_left = peek_right = 0
-    if apply_peek:
-        if fcol == 0:
-            peek_right = 80
-        elif fcol == len(cols) - 1:
-            peek_left = 80
-        else:
-            peek_left = peek_right = 40
-    eff_w = avail_w - 80 if apply_peek else avail_w
-
-    def width(w: Window) -> int:
-        return div((eff_w - igp) * w.swp, 100) - bw * 2
-
-    def col_width(w: Window) -> int:
-        return div((eff_w - igp) * w.swp, 100) + igp
-
-    focus_w = width(fs)
-    min_x = m.x + ogp + m.sl + peek_left
-    max_x = m.x + m.w - m.sr - ogp - focus_w - bw * 2 - peek_right
-    target_x = fs.wx
-    if len(cols) == 1 or fs.swp == 100:
-        target_x = m.x + m.sl + ogp + peek_left + div(eff_w - focus_w - bw * 2, 2)
-    elif target_x < min_x:
-        target_x = min_x
-    elif target_x > max_x:
-        target_x = max_x
-
-    def place_column(col: tuple[int, int], x: int) -> None:
-        n = col[1] - col[0] + 1
-        each = div(usable_h - (n - 1) * igp, n) if n > 1 else usable_h
-        for i in range(n):
-            _place(l[col[0] + i], x, usable_y + i * (each + igp), width(l[col[0]]), each - 2 * bw)
-
-    place_column(cols[fcol], target_x)
-    x = target_x
-    for col in cols[:fcol][::-1]:
-        x -= col_width(l[col[0]])
-        place_column(col, x)
-    x = target_x + col_width(fs)
-    for col in cols[fcol + 1:]:
-        place_column(col, x)
-        x += col_width(l[col[0]])
-
-    if len(cols) > 1:
-        first, last = l[0], l[cols[-1][0]]
-        abs_min_x = m.x + ogp + m.sl
-        shift = 0
-        if first.wx > abs_min_x:
-            shift = abs_min_x - first.wx
-        else:
-            abs_max_x = m.x + m.w - m.sr - ogp - last.ww - bw * 2
-            if last.wx < abs_max_x and first.wx < abs_min_x:
-                shift = min(abs_max_x - last.wx, abs_min_x - first.wx)
-        for win in l:
-            win.wx += shift
-    return [l[f]]
-
-
 def _organizer(ws: Workspace, m: Monitor, t: Theme) -> list[Window]:
     x, y, w, h = usable(m, t)
     bw, igp = t.border_width, t.inner_gaps
@@ -262,6 +180,10 @@ def arrange(ws: Workspace, m: Monitor, t: Theme, organizer: bool = False) -> lis
     """
     Places the tiled windows. Returns those to be raised, in this order
     """
+    if ws.layout == SCROLLING and not organizer:
+        return ws.wall.arrange(m, t)
+    for w in ws.floating:
+        w.box, w.scale = None, 1.
     n = len(ws.tiled)
     if n == 0:
         return []
@@ -273,6 +195,4 @@ def arrange(ws: Workspace, m: Monitor, t: Theme, organizer: bool = False) -> lis
         return _dwm(ws, m, t)
     if ws.layout == CENTERED and n > 2:
         return _centered(ws, m, t)
-    if ws.layout == SCROLLING:
-        return _scrolling(ws, m, t)
     return _cascade(ws, m, t)

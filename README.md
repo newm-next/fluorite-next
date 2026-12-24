@@ -6,7 +6,7 @@
 ![Changing workspaces](./screenshots/camera.png)
 ![Overview](./screenshots/overview.png)
 
-It reads the same `~/.config/fluorite/fluorite.conf` and `~/.Xresources` as the X11 version, so layouts, shortcuts, rules and colors are the ones you already have. The X11 version has [its own repository](https://github.com/L0Wigh/Fluorite), both can be installed.
+It reads the same `~/.config/fluorite/fluorite.conf` as the X11 version, so layouts, shortcuts and rules are the ones you already have. Colors, borders and gaps are in `~/.config/fluorite/wayland.conf`: the installer takes them over from `~/.Xresources`, which is not used otherwise (`fluorite-wayland --import-xresources` does it by hand). The X11 version has [its own repository](https://github.com/L0Wigh/Fluorite), both can be installed.
 
 ## Install
 
@@ -34,15 +34,46 @@ New ones:
 | `toggle_overview` | all ten workspaces at once. Arrows and Return, or the mouse |
 | `lock` | built-in lock screen (PAM), optionally after some time without input |
 | `reload` | read the configuration again |
-| Touchpad | three fingers to the side: next workspace, or column of the scrolling layout. Up: overview |
+| Scrolling layout | newm, see below |
+| Touchpad | three fingers to the side: next workspace. Up: overview. The scrolling layout has its own gestures |
 
 These are set in `~/.config/fluorite/wayland.conf`, see [wayland.conf](./wayland.conf) for all options. New actions only exist here: the X11 version ignores or rejects a `fluorite.conf` using them.
+
+## Scrolling layout: newm in a workspace
+
+This is [newm](https://github.com/newm-next/newm-next), with one wall per workspace. Windows are on tiles of a wall which goes on in all directions, the screen shows 2 x 2 of them at first. A single window is in the center. New ones go right of the others, then below, then onto a free tile, then next to the focused window. Placement, focus, zoom, overview and fullscreen follow its code, and so do the gestures with their inertia, snapping and throwing.
+
+| Touchpad | |
+|---|---|
+| Three fingers | scroll |
+| Four, up / down | zoom out / in |
+| Four, to the side | another workspace |
+| Five | `launcher` of `wayland.conf` |
+| Super and one, or a mouse | move the window |
+| Super and two, a wheel (with Shift: the width), or the right button | resize it |
+| Super on its own | overview, and back to the window below the pointer |
+
+| Action | |
+|---|---|
+| `focus_prev_window`, `focus_next_window`, `window_rotate` up / down | focus left, right, **down, up**: with the usual keys this is h l j k of vim |
+| `change_master_offset` up / down, `stack_rotate` up / down | move the window left, right, down, up |
+| `scrolling_resize_dec`, `_inc`, `_shorter`, `_taller` | resize it by a tile |
+| `scrolling_zoom_in`, `scrolling_zoom_out` | fewer or more tiles |
+| `reset_master_offset` | a single tile again, 2 x 2 on the screen |
+| `toggle_fullscreen` | zooms onto the window. Moving on to another one stays in fullscreen |
+| `toggle_overview` | same as Super on its own |
+| `toggle_workspace_overview` | all ten workspaces, with any layout |
+| `toggle_window_floating` | floating windows are on the wall as well, and move along |
+| `scrolling_cycle_stack` | windows can be put on top of each other: the next one of them |
+
+`scrolling_focus_` and `scrolling_move_` left, right, up and down do what they say. `change_layout` knows it as `scrolling` or `newm`, `scrolling { }` in `wayland.conf` has its settings. There are no blocks.
 
 ## What replaces what
 
 | X11 | Wayland |
 |---|---|
 | `setxkbmap`, `xrandr`, `feh`, `.xinitrc` | `keyboard`, `output`, `wallpaper`, `autostart` in `wayland.conf` |
+| `xrdb` | `colors`, `layout` and `border` in `wayland.conf` |
 | picom | built in |
 | xsecurelock | action `lock` |
 | dmenu | fuzzel, or dmenu itself by means of XWayland |

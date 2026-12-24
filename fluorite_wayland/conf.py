@@ -1,6 +1,6 @@
 """
-Reads the very same files as Fluorite on X11 - ~/.config/fluorite/fluorite.conf (libconfuse syntax) and ~/.Xresources - plus
-~/.config/fluorite/wayland.conf for whatever X11 leaves to other programs (keyboard layout, outputs, compositor effects, ...)
+Reads the very same ~/.config/fluorite/fluorite.conf (libconfuse syntax) as Fluorite on X11, plus ~/.config/fluorite/wayland.conf for
+its colors, borders and gaps, and whatever X11 leaves to other programs (keyboard layout, outputs, compositor effects, ...)
 """
 from __future__ import annotations
 from typing import Any, Callable, Iterator, Optional, Union
@@ -13,6 +13,7 @@ import re
 logger = logging.getLogger(__name__)
 
 CASCADE, DWM, CENTERED, STACKED, SCROLLING = range(5)
+# The last one is that of newm
 LAYOUTS = ["cascade", "dwm", "centered", "stacked", "scrolling"]
 UP, DOWN, RESET = range(3)
 MAX_WS = 10
@@ -203,7 +204,9 @@ ACTIONS = {
     'scrolling_move_up': VOID, 'scrolling_move_down': VOID, 'toggle_scratchpad_key': TEXT,
 
     # Only on Wayland
-    'toggle_overview': VOID, 'lock': VOID, 'reload': VOID,
+    'toggle_overview': VOID, 'toggle_workspace_overview': VOID, 'toggle_window_floating': VOID, 'lock': VOID, 'reload': VOID,
+    'scrolling_resize_taller': VOID, 'scrolling_resize_shorter': VOID, 'scrolling_zoom_in': VOID, 'scrolling_zoom_out': VOID,
+    'scrolling_cycle_stack': VOID,
 }
 
 
@@ -212,6 +215,7 @@ def parse_mode(arg: str) -> int:
 
 
 def parse_layout(arg: str) -> int:
+    arg = 'scrolling' if arg.lower() in ('newm', 'grid') else arg
     return LAYOUTS.index(arg.lower()) if arg.lower() in LAYOUTS else CASCADE
 
 
@@ -307,83 +311,43 @@ def matches(names: list[str], *candidates: Optional[str]) -> bool:
 
 
 """
-.Xresources
-"""
-class Theme:
-    def __init__(self) -> None:
-        self.border_width = 2
-        self.border_focused = '#eb6f92'
-        self.border_unfocused = '#524f67'
-        self.inner_gaps = 10
-        self.outer_gaps = 20
-        self.stack_offset = 5
-        self.default_master_offset = 0
-
-    @staticmethod
-    def load(path: str) -> Theme:
-        t = Theme()
-        try:
-            resources = _read_resources(path)
-        except OSError:
-            return t
-
-        def get(key: str, convert: Callable[[str], Any], default: Any) -> Any:
-            v = resources.get(key)
-            if v is None:
-                return default
-            try:
-                return convert(v)
-            except ValueError:
-                logger.warning("fluorite.%s: cannot use %r", key, v)
-                return default
-
-        def color(v: str) -> str:
-            return '#%06x' % (int(v.lstrip('#'), 16) & 0xffffff)
-
-        t.border_width = max(0, get('border_width', int, t.border_width))
-        t.inner_gaps = t.outer_gaps = get('gaps', int, None) if 'gaps' in resources else t.inner_gaps
-        if 'gaps' not in resources or t.inner_gaps is None:
-            t.inner_gaps, t.outer_gaps = 10, 20
-        t.inner_gaps = get('inner_gaps', int, t.inner_gaps)
-        t.outer_gaps = get('outer_gaps', int, t.outer_gaps)
-        t.stack_offset = get('stack_offset', int, t.stack_offset)
-        t.default_master_offset = get('default_master_offset', int, t.default_master_offset)
-        t.border_focused = get('border_focused', color, t.border_focused)
-        t.border_unfocused = get('border_unfocused', color, t.border_unfocused)
-        return t
-
-
-def _read_resources(path: str, defines: Optional[dict[str, str]] = None, depth: int = 0) -> dict[str, str]:
-    """
-    Those for fluorite. xrdb passes the file through the C preprocessor, #define and #include are commonly used for color schemes
-    """
-    result: dict[str, str] = {}
-    defines = {} if defines is None else defines
-    with open(path) as f:
-        text = re.sub(r'\\\n', '', re.sub(r'/\*.*?\*/', '', f.read(), flags=re.S))
-    for line in text.split('\n'):
-        line = line.strip()
-        if m := re.match(r'#\s*define\s+(\w+)\s+(.*)', line):
-            defines[m[1]] = m[2].strip()
-        elif m := re.match(r'#\s*include\s+["<](.+?)[">]', line):
-            included = os.path.join(os.path.dirname(path), os.path.expanduser(m[1]))
-            if depth < 10 and os.path.exists(included):
-                result.update(_read_resources(included, defines, depth + 1))
-        elif m := re.match(r'(?:fluorite\s*[.*]|\*\.?)\s*(\w+)\s*:\s*(.*)', line):
-            value = m[2].strip()
-            for _ in range(10):
-                if value not in defines:
-                    break
-                value = defines[value]
-            if line.startswith('*') and m[1] in result:
-                continue
-            result[m[1]] = value
-    return result
-
-
-"""
 wayland.conf
 """
+class Theme:
+    """
+    Colors, borders and gaps. A color can be given by its name in the section "colors": accent, color0 .. color15
+    """
+    def __init__(self, root: Optional[Section] = None) -> None:
+        root = root if root is not None else Section()
+
+        def section(name: str) -> Section:
+            return root.sections.get(name, [Section()])[-1]
+
+        colors, b, l = section('colors'), section('border'), section('layout')
+        self._colors = {k: v for k, v in colors.values.items() if isinstance(v, str)}
+        self.border_width = max(0, int(b.get_float('width', 2)))
+        self.border_focused = self.color(b.get('focused', 'accent' if 'accent' in self._colors else None), '#eb6f92')
+        self.border_unfocused = self.color(b.get('unfocused', 'color8' if 'color8' in self._colors else None), '#524f67')
+        self.inner_gaps = int(l.get_float('inner_gaps', 10))
+        self.outer_gaps = int(l.get_float('outer_gaps', 20))
+        self.stack_offset = int(l.get_float('stack_offset', 5))
+        self.default_master_offset = int(l.get_float('default_master_offset', 0))
+
+        s = section('scrolling')
+        self.wall_padding = max(0., s.get_float('padding', 6))
+
+    def color(self, value: Any, default: str) -> str:
+        if value is None:
+            return default
+        color = str(value)
+        for _ in range(10):
+            color = self._colors.get(color, color)
+        if re.fullmatch(r'#?([0-9a-fA-F]{6}|[0-9a-fA-F]{8})', color) is None:
+            logger.warning("Not a color: %r", value)
+            return default
+        return '#' + color.lstrip('#')
+
+
 class WaylandConfig:
     def __init__(self, root: Optional[Section] = None) -> None:
         root = root if root is not None else Section()
@@ -393,6 +357,7 @@ class WaylandConfig:
             found = root.sections.get(name, [])
             return found[-1] if found else none
 
+        self.theme = Theme(root)
         self.primary = root.get('primary')
         self.autostart = root.get_list('autostart')
         self.wallpaper = root.get('wallpaper')
@@ -436,7 +401,8 @@ class WaylandConfig:
 
         b = section('border')
         self.border_radius = max(0., b.get_float('radius', 12))
-        self.border_gradient = b.get('gradient')
+        gradient = b.get('gradient')
+        self.border_gradient = [self.theme.color(c, self.theme.border_focused) for c in gradient] if isinstance(gradient, list) else gradient
         self.border_angle = b.get_float('angle', 45)
         self.border_turn = b.get_float('turn', 180)
         self.border_turn_time = b.get_float('turn_time', .8)
@@ -445,7 +411,7 @@ class WaylandConfig:
         self.shadow_enabled = s.get_bool('enabled', True)
         self.shadow_size = max(1., s.get_float('size', 18))
         self.shadow_offset = s.get_float('offset_x', 0), s.get_float('offset_y', 5)
-        self.shadow_color = str(s.get('color', '#000000a0'))
+        self.shadow_color = self.theme.color(s.get('color'), '#000000a0')
 
         o2 = section('opacity')
         self.opacity_active = min(1., max(.05, o2.get_float('active', 1)))
@@ -455,6 +421,15 @@ class WaylandConfig:
         self.blur_windows = bl.get_list('windows')
         self.blur_radius = int(bl.get_float('radius', 5))
         self.blur_passes = int(bl.get_float('passes', 2))
+
+        # How fast fingers move things, as in newm
+        s = section('scrolling')
+        self.swipe_factor = max(.1, s.get_float('swipe_factor', 4))
+        self.zoom_factor = max(.1, s.get_float('zoom_factor', 4))
+        self.move_factor = max(.1, s.get_float('move_factor', 2))
+        self.finger_inertia = min(.98, max(0., s.get_float('inertia', .8)))
+        self.super_overview = s.get_bool('super_overview', True)
+        self.launcher = s.get('launcher')
 
         c = section('camera')
         self.camera_enabled = c.get_bool('enabled', True)

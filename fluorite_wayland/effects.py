@@ -271,6 +271,7 @@ class Wallpaper(PyWMBackgroundWidget):
         self._output = output
         self._from = self._to = self._target()
         self._started = 0.
+        self._wall = (0., 0.)
 
     def _target(self) -> float:
         m = next((m for m in self.wm.core.monitors if m.name == self._output.name), None)
@@ -303,6 +304,13 @@ class Wallpaper(PyWMBackgroundWidget):
         at = pan / 4.5 - 1.
         vertical = self.wm.wconf.ws_style == 'vertical'
         px, py = (0., .05 * depth * h * at) if vertical else (.05 * depth * w * at, 0.)
+        # Along with the wall of the scrolling layout, catching up a bit later
+        to = self.wm.get_wall_offset(self._output.name)
+        a, b = [p + (q - p) * .14 for p, q in zip(self._wall, to)]
+        self._wall = a, b
+        if abs(a - to[0]) + abs(b - to[1]) > .002:
+            self.damage()
+        px, py = px + .028 * depth * w * a, py + (.028 if vertical else .07) * depth * h * b
         return PyWMWidgetDownstreamState(-10000, (x + (w - bw) / 2 - px, y + (h - bh) / 2 - py, bw, bh), opacity=self.wm.fade, workspace=(x, y, w, h))
 
 

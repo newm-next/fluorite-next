@@ -16,9 +16,10 @@ from pywm import PyWM, PyWMView, PyWMViewDownstreamState, PyWMViewUpstreamState,
 from .conf import Config, Theme, WaylandConfig, ConfigError, keysym, matches, parse_color, MAX_WS, SCROLLING, \
     MOD_SHIFT, MOD_CTRL, MOD_ALT, MOD_3, MOD_LOGO, MOD_5, ACTIONS
 from .core import Core, Backend
-from .model import Monitor, Window
+from .model import Monitor, Window, Workspace
 from .effects import Target, Animated, Camera, Border, Shadow, Blur, Wallpaper, ScreenCorner, OverviewCell, OverviewLabel, \
     get_curve, smooth, Box
+from .gestures import Gestures
 from .ipc import Ipc
 from .keymap import Keymap
 from .lock import Locker
@@ -134,9 +135,11 @@ class View(PyWMView):
         assert self.up_state is not None
         logger.info("Window %s (%s)%s", self.app_id, self.title, " XWayland" if self.is_xwayland else "")
         self.managed = True
+        with self.wm.mutex:
+            self.wm.gestures.interrupt()
         self.wm.act(self.wm.core.map, self, self.pid, self.is_floating(), self.is_fixed(), self.names() + [self.title],
                     self.up_state.size, self.parent)
-        if self._starts_fullscreen and self.wm.core.active is self and self.window is not None and not self.window.fs:
+        if self._starts_fullscreen and self.wm.core.active is self and self.window is not None and not self.wm.core.is_fullscreen(self.window):
             self.wm.act(self.wm.core.toggle_fullscreen)
 
     def unmapped(self) -> None:
@@ -178,7 +181,7 @@ class View(PyWMView):
                 if w is None:
                     # Before there is anything to be seen
                     self._starts_fullscreen = on
-                elif w.fs != on and self.wm.core.active is self:
+                elif self.wm.core.is_fullscreen(w) != on and self.wm.core.active is self:
                     self.wm.act(self.wm.core.toggle_fullscreen)
             self.set_fullscreen(on)
 
@@ -379,12 +382,15 @@ class WaylandBackend(Backend):
     def workspace_changed(self, monitor: Monitor, old: int, new: int) -> None:
         self.wm.workspace_changed(monitor, old, new)
 
+    def min_size(self, view: Any) -> tuple[int, int]:
+        c = view.up_state.size_constraints if view.up_state is not None else []
+        return (max(0, c[0]), max(0, c[2])) if len(c) == 4 else (0, 0)
+
 
 class Compositor(PyWM[View]):
-    def __init__(self, directory: Optional[str] = None, resources: Optional[str] = None, debug: bool = False) -> None:
+    def __init__(self, directory: Optional[str] = None, debug: bool = False) -> None:
         self.mutex = RLock()
         self._dir = directory if directory is not None else config_dir()
-        self._resources = resources if resources is not None else os.path.expanduser("~/.Xresources")
         self._debug = debug
         self._nested = "WAYLAND_DISPLAY" in os.environ or "DISPLAY" in os.environ
         self._errors: list[str] = []
@@ -422,6 +428,14 @@ class Compositor(PyWM[View]):
         self._overview_on = False
         self._overview_changed = 0.
         self._swipe: Optional[list[float]] = None
+        self._swipe_done = self._swipe_ours = False
+        self._super_alone = False
+        self.gestures = Gestures(self)
+        # By workspace: how long the next animation takes, until when the last one does, and where its camera has been
+        self._wall_time: dict[int, float] = {}
+        self._catch_up: dict[int, float] = {}
+        self._wall_cameras: dict[int, Camera] = {}
+        self._wall_seen: dict[int, tuple[float, float, float, bool]] = {}
 
         self._awake_until = 0.
         self._awake = Condition()
@@ -453,7 +467,7 @@ class Compositor(PyWM[View]):
         # Something wrong in there: Keep what we have got
         self.conf = self._read("fluorite.conf", Config.load, self.conf)
         self.wconf = self._read("wayland.conf", WaylandConfig.load, self.wconf)
-        self.theme = Theme.load(self._resources)
+        self.theme = self.wconf.theme
 
     def _pywm_config(self) -> dict[str, Any]:
         c = self.wconf
@@ -500,7 +514,7 @@ class Compositor(PyWM[View]):
         """
         def stamps() -> list[Any]:
             res = []
-            for path in (os.path.join(self._dir, "fluorite.conf"), os.path.join(self._dir, "wayland.conf"), self._resources):
+            for path in (os.path.join(self._dir, "fluorite.conf"), os.path.join(self._dir, "wayland.conf")):
                 try:
                     s = os.stat(path)
                     res += [(s.st_mtime_ns, s.st_size, s.st_ino)]
@@ -559,6 +573,7 @@ class Compositor(PyWM[View]):
         Thread(target=self._tick, daemon=True).start()
         Thread(target=self._watch, daemon=True).start()
         Thread(target=self._repeat_keys, daemon=True).start()
+        self.gestures.start()
 
         with self.mutex:
             self._started = True
@@ -662,6 +677,7 @@ class Compositor(PyWM[View]):
 
     def command(self, action: str, arg: str) -> bool:
         with self.mutex:
+            self.gestures.interrupt()
             if action in ("focus", "close"):
                 view = next((v for v in self._views.values() if str(v._handle) == arg and v.managed), None)
                 if view is None:
@@ -692,6 +708,9 @@ class Compositor(PyWM[View]):
             return
         self.update_layers()
         self._sync_overview()
+
+        self._sync_wall_cameras()
+        self._sync_ws_distance()
 
         order = {v: i for i, v in enumerate(core.stack)}
         on_top: dict[int, int] = {}
@@ -728,17 +747,104 @@ class Compositor(PyWM[View]):
             if isinstance(wp, Wallpaper):
                 wp.moved(time.time())
 
+        self._wall_time = {}
         self._sync_focus()
         self.damage()
         self.damage_once()
         self.ipc.publish()
 
+    """
+    Walls, see wall.py and gestures.py
+    """
+    def wall_touched(self, ws: Workspace) -> None:
+        i = self.core.ws.index(ws)
+        ws.wall.live = True
+        self._catch_up[i] = max([v.anim.started + v.anim.duration for w in ws.windows() if (v := w.w).anim is not None], default=0.)
+
+    def wall_released(self, ws: Workspace, duration: float) -> None:
+        ws.wall.live = False
+        self._wall_time[self.core.ws.index(ws)] = max(.1, duration)
+        self.act(self.core.redraw_all)
+
+    def sync_live(self, ws: Workspace) -> None:
+        """
+        Only what fingers move
+        """
+        core, i = self.core, self.core.ws.index(ws)
+        mon = core.monitor_showing(i)
+        if mon is None or not ws.wall.live:
+            return
+        core.redraw(mon)
+        order = {v: n for n, v in enumerate(core.stack)}
+        for w in ws.windows():
+            self._sync_window(w, i, order, {})
+        if core.cr_ws == i:
+            for w in core.pad:
+                self._sync_pad(w, True, order, {})
+        self._sync_shadows([w.w for w in ws.tiled])
+        self.damage()
+        self.wake(.1)
+
+    def _sync_ws_distance(self) -> None:
+        """
+        A wall might be larger than the screen: The way to another workspace leads past everything there is on this side of both of
+        them. Otherwise windows which have not been there to be seen would end up in the middle of the screen
+        """
+        change, self._ws_change = self._ws_change, None
+        if change is None:
+            return
+        m, old, new = change
+        vertical = self.wconf.ws_style == 'vertical'
+        start, length = (m.y, m.h) if vertical else (m.x, m.w)
+
+        def reach(i: int) -> tuple[float, float]:
+            """
+            How far it goes beyond the start, and up to where, in screens
+            """
+            ws = self.core.ws[i]
+            boxes = [self._outer(w) for w in ws.tiled + ([] if ws.floating_hidden else ws.floating) if not w.fs]
+            k = 1 if vertical else 0
+            return max([0., *(start - b[k] for b in boxes)]) / length, max([length, *(b[k] + b[k + 2] - start for b in boxes)]) / length
+
+        first, last = min(old, new), max(old, new)
+        self._ws_distance = reach(first)[1] + reach(last)[0]
+        camera = self._cameras.get(m.name)
+        if camera is not None and self._ws_distance > 1.:
+            # Further, but not at the same pace
+            camera.duration *= 1. + .4 * math.log2(self._ws_distance)
+
+    def _sync_wall_cameras(self) -> None:
+        """
+        Going further than what can be seen: the camera pulls back on the way
+        """
+        t = time.time()
+        self._wall_cameras = {}
+        for m in self.core.monitors:
+            ws = self.core.ws[m.ws]
+            if ws.layout != SCROLLING:
+                self._wall_seen.pop(m.ws, None)
+                continue
+            wall = ws.wall
+            now = wall.i + wall.size / 2, wall.j + wall.size / 2, wall.size, wall.overview is not None
+            before, self._wall_seen[m.ws] = self._wall_seen.get(m.ws, now), now
+            distance = math.hypot(now[0] - before[0], now[1] - before[1]) / max(now[2], before[2])
+            if distance > 1.01 and not now[3] and not before[3] and self.wconf.camera_enabled and self.wconf.anim_enabled and not wall.live:
+                duration = self._wall_time.get(m.ws, self.wconf.anim_time) * (1. + .5 * math.log2(distance))
+                strength = 1. - max(.45, 1. / (1. + 3. * self.wconf.camera_strength * (distance - 1.)))
+                self._wall_time[m.ws] = duration
+                self._cameras[m.name] = self._wall_cameras[m.ws] = Camera((m.x + m.w / 2, m.y + m.h / 2), strength, t, duration)
+                self._camera_workspaces = (m.ws,)
+                self._camera_old = self._camera_new = -1
+
     def _outer(self, w: Window) -> Box:
         bw = self.theme.border_width
         x, y = float(w.wx), float(w.wy)
         d = self.core.drag
-        if d is not None and d['kind'] == 'swap' and d['window'] is w:
-            x, y = x + d['dx'], y + d['dy']
+        if d is not None and d['window'] is w:
+            if d['kind'] == 'swap':
+                x, y = x + d['dx'], y + d['dy']
+        elif w.box is not None:
+            return w.box
         return x, y, float(max(1, w.ww) + 2 * bw), float(max(1, w.wh) + 2 * bw)
 
     def _style(self, view: View) -> dict[str, Any]:
@@ -785,12 +891,23 @@ class Compositor(PyWM[View]):
             target = Target(self._outer(w), z, **self._style(view))
             view.set_size(w.ww, w.wh)
             view.set_maximized_if_needed(False)
+            if ws.layout == SCROLLING and w.box is not None:
+                # Everything gets smaller together
+                wall = ws.wall
+                target.scale = w.scale
+                target.border *= min(1., w.scale)
+                target.radius /= max(1., wall.size / 2)
+                if wall.fullscreen is not None and wall.overview is None:
+                    target.z += Z_FULLSCREEN
+                    if not floating:
+                        target.border = target.radius = 0.
+                        view.set_maximized_if_needed(wall.covers(w))
         dragged = core.drag is not None and core.drag['window'] is w
         if floating:
             view.shadow_depth = .2
         if not floating and not dragged:
             # Those of the scrolling layout do not end up on other monitors
-            target.clip = area
+            target.clip = area if not w.held else None
 
         view.set_focused(view is core.active and i == core.cr_ws)
 
@@ -805,10 +922,11 @@ class Compositor(PyWM[View]):
             view._workspace_shown = mon
             return
 
-        beside = self._beside(target, m, 1. if i > m.ws else -1.).copy(accepts_input=False)
         camera = self._cameras.get(m.name)
         if camera is not None and (camera.done(time.time()) or i not in self._camera_workspaces):
             camera = None
+        distance = self._ws_distance if camera is not None else 1.
+        beside = self._beside(target, m, distance if i > m.ws else -distance).copy(accepts_input=False)
 
         if mon is None:
             # To the side, together with its workspace
@@ -821,16 +939,24 @@ class Compositor(PyWM[View]):
         if hidden:
             view.set_target(self._smaller(target), False)
         elif first or view.anim is None:
-            view.set_target(target, True, start=self._smaller(target))
+            start = self._smaller(target)
+            if ws.layout == SCROLLING and not floating:
+                # Out of the middle of its tile
+                x, y, bw, bh = target.box
+                start = target.copy(box=(x + bw / 2 - .5, y + bh / 2 - .5, 1., 1.), accepts_input=False)
+            view.set_target(target, True, start=start)
         elif camera is not None and view._workspace_shown is None and self._camera_new == i:
             # Coming in from the other side
-            came_from = 1. if i > self._camera_old else -1.
+            came_from = distance if i > self._camera_old else -distance
             view.set_target(target.copy(clip=area), True, camera.duration, self.ws_curve,
                             start=self._beside(target, m, came_from) if not view.anim.running(time.time()) else None, camera=camera)
         elif not view.visible:
             view.set_target(target, True, start=self._smaller(target))
         elif dragged:
             view.set_target(target, True, 0.)
+        elif ws.wall.live:
+            # As it is, unless it has still been on its way when the fingers came down
+            view.set_target(target, True, max(0., self._catch_up.get(i, 0.) - time.time()), get_curve('ease-out'))
         else:
             if view._workspace_shown != mon:
                 # Moving from one monitor to another
@@ -838,7 +964,7 @@ class Compositor(PyWM[View]):
                 self.wake(self.wconf.anim_time + .05, lambda: self.act(lambda: None))
             elif view.anim.target.clip is None and view.anim.running(time.time()):
                 target.clip = None
-            view.set_target(target, True)
+            view.set_target(target, True, self._wall_time.get(i), camera=self._wall_cameras.get(i))
         view._workspace_shown = mon
 
     def _beside(self, target: Target, m: Monitor, side: float) -> Target:
@@ -880,7 +1006,7 @@ class Compositor(PyWM[View]):
             view.set_target(above, False)
         elif not view.visible:
             view.set_target(target, True, start=above)
-        elif core.drag is not None and core.drag['window'] is w:
+        elif (core.drag is not None and core.drag['window'] is w) or w.held or core.cur.wall.live:
             view.set_target(target, True, 0.)
         else:
             view.set_target(target, True)
@@ -1059,14 +1185,27 @@ class Compositor(PyWM[View]):
     """
     _camera_workspaces: tuple[int, ...] = ()
     _camera_old = _camera_new = -1
+    _ws_change: Optional[tuple[Monitor, int, int]] = None
+    _ws_distance = 1.
 
     def workspace_changed(self, monitor: Monitor, old: int, new: int) -> None:
         self._camera_workspaces = (old, new)
         self._camera_old, self._camera_new = old, new
+        self._ws_change = monitor, old, new
         distance = abs(new - old)
         strength = min(.6, self.wconf.camera_strength * (1. + .5 * math.log2(distance))) if self.wconf.camera_enabled and self.wconf.ws_style != 'none' else 0.
         self._cameras[monitor.name] = Camera((monitor.x + monitor.w / 2, monitor.y + monitor.h / 2), strength, time.time(),
                                              self.wconf.ws_time if self.wconf.anim_enabled and self.wconf.ws_style != 'none' else .001)
+
+    def get_wall_offset(self, monitor: str) -> tuple[float, float]:
+        """
+        How far the wallpaper has moved along with the wall, from -1 to 1
+        """
+        m = next((m for m in self.core.monitors if m.name == monitor), None)
+        if m is None or self.core.ws[m.ws].layout != SCROLLING:
+            return 0., 0.
+        w = self.core.ws[m.ws].wall
+        return math.tanh((w.i + w.size / 2 - 1) / 5), math.tanh((w.j + w.size / 2 - 1) / 5)
 
     def get_camera(self, monitor: str) -> Optional[Camera]:
         return self._cameras.get(monitor)
@@ -1128,8 +1267,31 @@ class Compositor(PyWM[View]):
         self._raw_modifiers = (depressed, latched, locked, group)
         return bool(PyWM._modifiers(self, depressed, latched, locked, group))
 
+    def on_modifiers(self, modifiers: PyWMModifiers, last_modifiers: PyWMModifiers) -> bool:
+        """
+        Super on its own is the overview, as in newm
+        """
+        with self.mutex:
+            before, now = self._to_mod(last_modifiers), self._to_mod(modifiers)
+            meta = self.conf.meta
+            if now & meta and not before & meta:
+                self._super_alone = now == meta
+            elif before & meta and not now & meta:
+                moving = self.gestures.overlay is not None
+                self.gestures.modifiers_released()
+                if self._super_alone and not moving and now == 0 and self.wconf.super_overview and not self.locker.locked and \
+                        self.core.capture is None and self.core.on_wall():
+                    self.act(self.core.toggle_overview)
+                self._super_alone = False
+            elif now != before:
+                self._super_alone = False
+        return False
+
     def _get_mod(self) -> int:
-        m = self.modifiers
+        return self._to_mod(self.modifiers)
+
+    @staticmethod
+    def _to_mod(m: PyWMModifiers) -> int:
         return (MOD_SHIFT if m.shift else 0) | (MOD_CTRL if m.ctrl else 0) | (MOD_ALT if m.alt else 0) | (MOD_LOGO if m.logo else 0) | \
             (MOD_3 if m.mod2 else 0) | (MOD_5 if m.mod3 else 0)
 
@@ -1148,6 +1310,7 @@ class Compositor(PyWM[View]):
             return False
 
         with self.mutex:
+            self._super_alone = False
             if state != PYWM_PRESSED:
                 if self._repeat is not None and self._repeat[0] == keycode:
                     self._repeat = None
@@ -1156,6 +1319,7 @@ class Compositor(PyWM[View]):
                     return True
                 return False
 
+            self.gestures.interrupt()
             mod, key = self._get_mod(), self._get_keysym(keysyms)
             key = next((k for k in self._keys.get(keycode, []) if any(b.key == k and b.mod == mod for b in self.conf.bindings)), key)
             if self.core.overview and mod == 0 and self._overview_key(keysyms):
@@ -1194,6 +1358,9 @@ class Compositor(PyWM[View]):
             return False
         with self.mutex:
             x, y = self.cursor_pos
+            if self._meta() and self.core.on_wall() and self.gestures.motion(delta_x, delta_y):
+                self._super_alone = False
+                return True
             if self.core.overview:
                 i = self._overview_at(x, y)
                 if i is not None and i != self.core.overview_selected:
@@ -1210,7 +1377,10 @@ class Compositor(PyWM[View]):
             return True
         with self.mutex:
             x, y = self.cursor_pos
+            self._super_alone = False
             if state != PYWM_PRESSED:
+                if button == 273:
+                    self.gestures.resizing = False
                 if button in self._captured_buttons:
                     self._captured_buttons.discard(button)
                     if self.core.drag is not None:
@@ -1225,6 +1395,12 @@ class Compositor(PyWM[View]):
                 self._captured_buttons.add(button)
                 i = self._overview_at(x, y)
                 self.act(self.core.leave_overview, i)
+                return True
+
+            if self._meta() and self.core.on_wall():
+                # Moving the pointer is all it takes, the right button makes it resize instead
+                self.gestures.resizing = button == 273
+                self._captured_buttons.add(button)
                 return True
 
             if self._meta() and self.core.button_press(button, bool(self._get_mod() & MOD_ALT), x, y):
@@ -1244,37 +1420,58 @@ class Compositor(PyWM[View]):
         with self.mutex:
             if self.core.overview:
                 return True
-            if self._meta() and orientation == 0 and delta != 0 and self.core.cur.layout == SCROLLING and not self.core.cur.fs:
-                self.act(self.core.scroll, delta < 0)
+            if self._meta() and delta != 0 and self.core.on_wall():
+                self._super_alone = False
+                d = delta if self.wconf.natural_scroll else -delta
+                if source != 1:
+                    # A wheel only knows one direction, and has got to turn quite a bit
+                    d *= 5.
+                    if self._get_mod() & MOD_SHIFT:
+                        orientation = 1 - orientation
+                self.gestures.axis(-d if orientation == 1 else 0., -d if orientation == 0 else 0.)
                 return True
         return False
 
     def on_gesture(self, kind: str, time_msec: int, args: list[Union[float, int]]) -> bool:
         """
-        Three fingers to the left or right: Next column or workspace. Up: Overview
+        Three fingers to the left or right: Next workspace. Up: Overview. On a wall it is as in newm, see gestures.py
         """
         if kind != "swipe" or self.locker.locked:
             return False
         with self.mutex:
+            self._super_alone = False
             if len(args) == 1:
-                self._swipe = [0., 0.] if int(args[0]) == 3 else None
-                return self._swipe is not None
+                fingers = int(args[0])
+                if fingers < 2:
+                    # Has been the end
+                    ours, self._swipe_ours, self._swipe = self._swipe_ours, False, None
+                    self.gestures.swipe_end()
+                    return ours
+                if self.gestures.swipe(fingers, None):
+                    self._swipe, self._swipe_ours = None, True
+                    return True
+                self._swipe = [0., 0.] if fingers == 3 or (fingers == 4 and not self.core.on_wall()) else None
+                self._swipe_done = False
+                self._swipe_ours = self._swipe is not None
+                return self._swipe_ours
+            if len(args) >= 3 and self.gestures.swipe(int(args[0]), (float(args[1]), float(args[2]))):
+                return True
             if self._swipe is None:
-                return False
+                return self._swipe_ours
             if len(args) >= 3 and int(args[0]) != 0:
+                if self._swipe_done:
+                    return True
                 self._swipe = [self._swipe[0] + float(args[1]), self._swipe[1] + float(args[2])]
                 x, y = self._swipe
                 if abs(x) > 180 and abs(x) > 1.5 * abs(y):
                     self._swipe = [0., 0.]
                     right = (x < 0) == self.wconf.natural_scroll
-                    if self.core.cur.layout == SCROLLING and not self.core.overview:
-                        self.act(self.core.scrolling_focus_right if right else self.core.scrolling_focus_left)
-                    else:
-                        self.act(self.core.next_workspace, 1 if right else -1)
+                    self.act(self.core.next_workspace, 1 if right else -1)
                 elif abs(y) > 150 and abs(y) > 1.5 * abs(x):
-                    self._swipe = [0., -math.copysign(1e9, y)]
+                    # Only once until the fingers have been lifted
+                    self._swipe_done = True
                     if (y < 0) != self.core.overview:
-                        self.act(self.core.toggle_overview)
+                        self.act(self.core.toggle_workspace_overview)
                 return True
         return False
 
@@ -1305,7 +1502,7 @@ class Compositor(PyWM[View]):
             if not v.managed or w is None:
                 continue
             res += [{'id': v._handle, 'title': v.title, 'app_id': v.app_id, 'pid': v.pid, 'xwayland': bool(v.is_xwayland),
-                     'workspace': self.core.workspace_of(v), 'scratchpad': pads.get(id(w)), 'floating': not self.is_tiled(w), 'fullscreen': w.fs,
+                     'workspace': self.core.workspace_of(v), 'scratchpad': pads.get(id(w)), 'floating': not self.is_tiled(w), 'fullscreen': self.core.is_fullscreen(w),
                      'focused': v is self.core.active, 'visible': v.visible, 'urgent': v in self.core.urgent,
                      'geometry': [w.wx, w.wy, w.ww, w.wh]}]
         return res

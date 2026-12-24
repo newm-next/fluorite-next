@@ -13,7 +13,7 @@ import time
 from .conf import Config, Theme, Binding, keysym, matches, \
     CASCADE, DWM, CENTERED, STACKED, SCROLLING, LAYOUTS, UP, DOWN, RESET, MAX_WS, \
     ACTIONS, VOID, MODE, WORKSPACE, LAYOUT, TEXT, parse_mode, parse_layout
-from .model import Window, Workspace, Monitor, arrange, columns, col_start, col_end, focused_index, div
+from .model import Window, Workspace, Monitor, arrange, div
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +34,7 @@ class Backend:
     def reload(self) -> None: ...
     def is_descendant(self, parent: int, child: int) -> bool: return False
     def workspace_changed(self, monitor: Monitor, old: int, new: int) -> None: ...
+    def min_size(self, view: Any) -> tuple[int, int]: return 0, 0
 
 
 class Core:
@@ -63,7 +64,6 @@ class Core:
         self.stack: list[Any] = []
 
         self._no_warp = False
-        self._last_scroll = 0.
         # Moving, resizing or swapping windows using the pointer
         self.drag: Optional[dict[str, Any]] = None
 
@@ -128,45 +128,42 @@ class Core:
         if len(l) > 0:
             l[0].fs = False
         l.insert(0, w)
-        w.stk_blw = False
         w.fc = True
-
-    def _add_scrolling(self, l: list[Window], w: Window) -> None:
-        """
-        Right of the focused column
-        """
-        target = focused_index(l)
-        self._reset_focus(l)
-        w.stk_blw = False
-        w.fc = True
-        if target is None:
-            l.insert(0, w)
-        else:
-            l.insert(col_end(l, target) + 1, w)
 
     def _add_tiled(self, ws: Workspace, w: Window) -> None:
-        if ws.layout == SCROLLING:
-            self._add_scrolling(ws.tiled, w)
-        else:
+        w.gi = None
+        if ws.layout != SCROLLING:
             self._add(ws.tiled, w)
+            return
+        focused = next((o for o in ws.tiled if o.fc), None)
+        self._reset_focus(ws.tiled)
+        w.fc = True
+        ws.tiled.append(w)
+        ws.wall.add(w, focused, self.backend.min_size(w.w) if w.w is not None else (0, 0))
 
     def _remove(self, l: list[Window], w: Window) -> None:
         """
-        The next one (or the previous one if it has been the last one) is focused
+        The next one (or the previous one if it has been the last one) is focused. On a wall: the closest one, if it had the focus
         """
         i = l.index(w)
-        prev = l[i - 1] if i > 0 else None
-        if prev is not None and prev.stk_blw and not w.stk_blw:
-            prev.stk_blw = False
         del l[i]
-        w.stk_blw = False
+        wall = next((ws.wall for ws in self.ws if ws.tiled is l and ws.layout == SCROLLING), None)
         if len(l) == 0:
             self.active = None
+        elif wall is not None and w.gi is not None:
+            successor = next((o for o in l if o.fc), None)
+            if successor is None:
+                successor = wall.closest(w.gi + w.gw / 2, w.gj + w.gh / 2) or l[-1]
+                successor.fc = True
+                wall.focus(successor)
+            self.active = successor.w
         else:
             successor = l[i] if i < len(l) else l[-1]
             self._reset_focus(l)
             successor.fc = True
             self.active = successor.w
+        w.gi = w.fi = w.box = None
+        w.scale = 1.
 
     def raise_(self, view: Any) -> None:
         if view in self.stack:
@@ -186,6 +183,8 @@ class Core:
         if w.fs:
             m = self.mon
             return m.x + m.w / 2, m.y + m.h / 2
+        if w.box is not None:
+            return w.box[0] + w.box[2] / 2, w.box[1] + w.box[3] / 2
         bw = self.theme.border_width
         return w.wx + bw + w.ww / 2, w.wy + bw + w.wh / 2
 
@@ -352,6 +351,7 @@ class Core:
         mon = self.monitor_showing(i)
         ws = Workspace(self.ws[i].layout, self.ws[i].mo)
         ws.tiled = [w.copy() for w in self.ws[i].tiled]
+        ws.wall = self.ws[i].wall.copy(ws)
         new = Window(None)
         self._add_tiled(ws, new)
         arrange(ws, self.monitors[mon if mon is not None else self.cr_mon], self.theme)
@@ -363,7 +363,7 @@ class Core:
             self.monitors = [Monitor("none", 0, 0, 1280, 720)]
             self.monitors[0].ws = self.cr_ws
         if self.overview:
-            self.toggle_overview()
+            self.toggle_workspace_overview()
         if self.organizer:
             self.toggle_organizer()
 
@@ -513,7 +513,7 @@ class Core:
         if self.organizer:
             self.toggle_organizer()
         if self.overview:
-            self.toggle_overview()
+            self.toggle_workspace_overview()
         key = next((k for k, pad in self.pads.items() if w in pad), None)
         if key is not None:
             if self.shown_pad != key:
@@ -532,6 +532,8 @@ class Core:
                 self.cur.floating_hidden = False
             self._reset_focus(self.cur.tiled)
             self._reset_focus(self.cur.floating)
+            if self.cur.layout == SCROLLING and w in self.cur.tiled:
+                self.cur.wall.focus(w)
         w.fc = True
         self.active = view
         self._refresh()
@@ -541,7 +543,7 @@ class Core:
     """
     def show_workspace(self, ws: int) -> None:
         if self.overview:
-            self.toggle_overview()
+            self.toggle_workspace_overview()
         if ws == self.cr_ws or self.organizer or not 0 <= ws < MAX_WS:
             return
 
@@ -558,6 +560,7 @@ class Core:
             self.cr_ws = ws
             self.mon.ws = ws
             self.active = None
+            self.ws[old].wall.set_overview(False)
             self.backend.workspace_changed(self.mon, old, ws)
 
         cur = self.cur
@@ -591,7 +594,7 @@ class Core:
             self.cur.fs = False
         if w in self.cur.tiled:
             self._remove(self.cur.tiled, w)
-            self._add(target.tiled, w)
+            self._add_tiled(target, w)
         else:
             self._remove(self.cur.floating, w)
             self._add(target.floating, w)
@@ -611,6 +614,10 @@ class Core:
     Tiled windows
     """
     def rotate_windows(self, mode: int) -> None:
+        if self.on_wall():
+            # The keys next to those for left and right: down and up, as in vim
+            self._wall_focus(0, 1 if mode == UP else -1)
+            return
         ws = self.cur
         l = ws.tiled
         if ws.fs or ws.layout == SCROLLING or len(l) < 2 or mode not in (UP, DOWN):
@@ -642,6 +649,9 @@ class Core:
             self.active = l[i].w
 
     def rotate_stack(self, mode: int) -> None:
+        if self.on_wall():
+            self._wall_move(0, 1 if mode == UP else -1)
+            return
         ws = self.cur
         l = ws.tiled
         if ws.fs or self.organizer or ws.layout == SCROLLING or len(l) < 3 or mode not in (UP, DOWN):
@@ -658,6 +668,9 @@ class Core:
         if mode == RESET:
             self.reset_master_offset()
             return
+        if self.on_wall():
+            self._wall_move(-1 if mode == UP else 1, 0)
+            return
         ws = self.cur
         if ws.fs or len(ws.tiled) < 2 or self.organizer or ws.layout == SCROLLING:
             return
@@ -669,12 +682,20 @@ class Core:
         self._refresh()
 
     def reset_master_offset(self) -> None:
+        if self.on_wall():
+            w = self._wall_window()
+            if w is not None:
+                w.gw = w.gh = 1.
+                self.cur.wall.zoom(2 - round(self.cur.wall.size))
+                self.cur.wall.focus(w)
+                self._refresh()
+            return
         if not self.cur.fs and len(self.cur.tiled) >= 2 and not self.organizer:
             self.cur.mo = self.theme.default_master_offset
             self._refresh()
 
     def swap_with_master(self) -> None:
-        if self.organizer or self.overview:
+        if self.organizer or self.overview or self.on_wall():
             return
         w = self.focused_window()
         l = self.cur.tiled
@@ -683,13 +704,15 @@ class Core:
         if self.cur.fs:
             self.toggle_fullscreen()
         self._remove(l, w)
-        w.swp = 50
         self._add_tiled(self.cur, w)
         self.active = w.w
         self.raise_(w.w)
         self._refresh()
 
     def focus_next(self) -> None:
+        if self.on_wall():
+            self._wall_focus(1, 0)
+            return
         ws = self.cur
         if self.overview or ws.layout == SCROLLING or len(ws.tiled) < 2 or ws.fs or (ws.layout == STACKED and not self.organizer):
             return
@@ -699,6 +722,9 @@ class Core:
         self._focus_tiled(lambda i, n: (i + 1) % n)
 
     def focus_prev(self) -> None:
+        if self.on_wall():
+            self._wall_focus(-1, 0)
+            return
         ws = self.cur
         if self.overview or ws.layout == SCROLLING or len(ws.tiled) < 2 or ws.fs or (ws.layout == STACKED and not self.organizer):
             return
@@ -723,7 +749,18 @@ class Core:
         ws = self.cur
         if ws.fs or self.organizer or self.overview or not 0 <= layout < len(LAYOUTS):
             return
+        if ws.layout == SCROLLING:
+            ws.wall.set_overview(False)
+            ws.wall.leave_fullscreen()
         ws.layout = self.conf.starting_layout if ws.layout == layout else layout
+        focused = next((w for w in ws.tiled if w.fc), None)
+        if ws.layout == SCROLLING and focused is not None:
+            # Everything gets its place first
+            self.redraw()
+            ws.wall.focus(focused)
+            self.active = focused.w
+            self._refresh()
+            return
         self._reset_focus(ws.tiled)
         self._reset_focus(ws.floating)
         if len(ws.tiled) > 0:
@@ -736,10 +773,22 @@ class Core:
             layout = (self.cur.layout + 1) % len(LAYOUTS)
             self.change_layout(layout)
 
+    def is_fullscreen(self, w: Window) -> bool:
+        return w.fs or any(ws.layout == SCROLLING and w in ws.tiled and ws.wall.covers(w) for ws in self.ws)
+
     def toggle_fullscreen(self) -> None:
         if self.organizer or self.overview:
             return
         ws = self.cur
+        if self.on_wall():
+            ws.wall.set_overview(False)
+            w = self._wall_window()
+            if ws.wall.fullscreen is not None:
+                ws.wall.leave_fullscreen()
+            elif w is not None and self.active is w.w:
+                ws.wall.enter_fullscreen(w)
+            self._refresh()
+            return
         if ws.fs:
             for w in ws.windows():
                 if w.fs:
@@ -758,11 +807,44 @@ class Core:
     """
     Floating windows
     """
+    def toggle_window_floating(self) -> None:
+        """
+        On a wall it stays about where it is
+        """
+        w = self.focused_window()
+        if w is None or self.organizer or self.overview or self.cur.fs or w not in self.cur.windows():
+            return
+        if w in self.cur.floating:
+            self.tile_window()
+            return
+        box = w.box if w.box is not None else (float(w.wx), float(w.wy), 0., 0.)
+        self._remove(self.cur.tiled, w)
+        w.wx, w.wy = round(box[0]) + 40, round(box[1]) + 40
+        self.cur.floating_hidden = False
+        self._add(self.cur.floating, w)
+        self.active = w.w
+        self._refresh()
+
     def tile_window(self) -> None:
         if self.organizer or self.overview or self.cur.fs:
             return
         w = self.focused_window()
         if w is None or w not in self.cur.floating:
+            return
+        if self.on_wall() and w.fi is not None:
+            wall, bw = self.cur.wall, 2 * self.theme.border_width
+            wall.set_overview(False)
+            place = (float(round(w.fi)), float(round(w.fj)), float(max(1, round((w.ww + bw) * wall.size / wall.width))),
+                     float(max(1, round((w.wh + bw) * wall.size / wall.height))))
+            self._remove(self.cur.floating, w)
+            self._reset_focus(self.cur.tiled)
+            self.cur.tiled.append(w)
+            w.gi, w.gj, w.gw, w.gh = place
+            w.fc = True
+            wall.focus(w)
+            wall.validate_stacks(w)
+            self.active = w.w
+            self._refresh()
             return
         self._remove(self.cur.floating, w)
         self._add_tiled(self.cur, w)
@@ -908,8 +990,26 @@ class Core:
         self.organizer = False
 
     def toggle_overview(self) -> None:
+        """
+        With the scrolling layout that is the one of newm: Everything on the wall, on each monitor having one
+        """
+        if self.on_wall():
+            walls = [self.ws[m.ws] for m in self.monitors if self.ws[m.ws].layout == SCROLLING and not self.ws[m.ws].fs]
+            on = any(ws.wall.overview is None for ws in walls)
+            for ws in walls:
+                ws.wall.set_overview(on, next((w for w in ws.tiled if w.fc), None))
+            self.redraw_all()
+            self._no_warp = True
+            self.apply_focus()
+            self._no_warp = False
+        else:
+            self.toggle_workspace_overview()
+
+    def toggle_workspace_overview(self) -> None:
         if self.organizer or len(self.monitors) == 0:
             return
+        for ws in self.ws:
+            ws.wall.set_overview(False)
         self.overview = not self.overview
         self.overview_selected = self.cr_ws
         if self.overview:
@@ -928,144 +1028,69 @@ class Core:
 
     def leave_overview(self, ws: Optional[int]) -> None:
         if self.overview:
-            self.toggle_overview()
+            self.toggle_workspace_overview()
             if ws is not None:
                 self.show_workspace(ws)
 
     """
-    Scrolling layout
+    Scrolling layout, see wall.py. What fingers do is in gestures.py
     """
-    def _scrolling(self) -> Optional[tuple[list[Window], int]]:
-        ws = self.cur
-        i = focused_index(ws.tiled)
-        if ws.layout != SCROLLING or ws.fs or self.organizer or self.overview or i is None:
-            return None
-        return ws.tiled, i
+    def on_wall(self) -> bool:
+        return len(self.monitors) > 0 and self.cur.layout == SCROLLING and not self.cur.fs and not self.organizer and not self.overview
 
-    def _scroll_to(self, l: list[Window], i: int) -> None:
-        self._reset_focus(l)
-        l[i].fc = True
-        self.active = l[i].w
-        self._refresh()
+    def _wall_window(self) -> Optional[Window]:
+        return next((w for w in self.cur.tiled if w.fc and w.gi is not None), None) if self.on_wall() else None
 
-    def scrolling_focus_left(self) -> None:
-        if (s := self._scrolling()) is not None:
-            start = col_start(*s)
-            if start > 0:
-                self._scroll_to(s[0], col_start(s[0], start - 1))
+    def _wall_focus(self, di: int, dj: int) -> None:
+        w = self._wall_window()
+        if w is None:
+            return
+        if self.active is not w.w and self.is_managed_here(self.active):
+            # From a floating one back to the wall
+            o: Optional[Window] = w
+        else:
+            o = self.cur.wall.next(w, di, dj)
+        if o is not None:
+            self._reset_focus(self.cur.tiled)
+            o.fc = True
+            self.active = o.w
+            self.cur.wall.focus(o)
+            self._refresh()
 
-    def scrolling_focus_right(self) -> None:
-        if (s := self._scrolling()) is not None:
-            end = col_end(*s)
-            if end < len(s[0]) - 1:
-                self._scroll_to(s[0], end + 1)
+    def _wall_move(self, di: int, dj: int) -> None:
+        w = self._wall_window()
+        if w is not None:
+            self.cur.wall.move(w, di, dj)
+            self._refresh()
 
-    def scrolling_focus_up(self) -> None:
-        if (s := self._scrolling()) is not None and s[1] > 0 and s[0][s[1] - 1].stk_blw:
-            self._scroll_to(s[0], s[1] - 1)
+    def _wall_resize(self, dw: int, dh: int) -> None:
+        w = self._wall_window()
+        if w is not None:
+            self.cur.wall.resize(w, dw, dh)
+            self._refresh()
 
-    def scrolling_focus_down(self) -> None:
-        if (s := self._scrolling()) is not None and s[0][s[1]].stk_blw and s[1] < len(s[0]) - 1:
-            self._scroll_to(s[0], s[1] + 1)
+    def _wall_zoom(self, delta: int) -> None:
+        if self.on_wall() and self.cur.wall.overview is None:
+            self.cur.wall.zoom(delta)
+            w = self._wall_window()
+            if w is not None:
+                self.cur.wall.focus(w)
+            self._refresh()
 
-    @staticmethod
-    def _take_out(l: list[Window], i: int) -> Window:
+    def cycle_stack(self) -> None:
         """
-        Does not break the column it has been in
+        The next one of those on top of each other
         """
-        w = l.pop(i)
-        if i > 0 and l[i - 1].stk_blw and not w.stk_blw:
-            l[i - 1].stk_blw = False
-        w.stk_blw = False
-        return w
-
-    def scrolling_move_left(self) -> None:
-        """
-        Out of a column with several windows, or the whole column
-        """
-        if (s := self._scrolling()) is None:
+        w = self._wall_window()
+        if w is None:
             return
-        l, i = s
-        start, end = col_start(l, i), col_end(l, i)
-        if end > start:
-            w = self._take_out(l, i)
-            l.insert(start, w)
-            w.swp = 50
-        elif start > 0:
-            w = self._take_out(l, i)
-            l.insert(col_start(l, start - 1), w)
-        self._refresh()
-
-    def scrolling_move_right(self) -> None:
-        if (s := self._scrolling()) is None:
-            return
-        l, i = s
-        start, end = col_start(l, i), col_end(l, i)
-        if end > start:
-            w = self._take_out(l, i)
-            l.insert(end, w)
-            w.swp = 50
-        elif end < len(l) - 1:
-            next_end = col_end(l, end + 1)
-            w = self._take_out(l, i)
-            l.insert(next_end, w)
-        self._refresh()
-
-    def _scrolling_swap(self, l: list[Window], i: int) -> None:
-        """
-        With the one below, within a column
-        """
-        l[i].stk_blw, l[i + 1].stk_blw = l[i + 1].stk_blw, l[i].stk_blw
-        l[i], l[i + 1] = l[i + 1], l[i]
-        self._refresh()
-
-    def scrolling_move_up(self) -> None:
-        if (s := self._scrolling()) is not None and s[1] > 0 and s[0][s[1] - 1].stk_blw:
-            self._scrolling_swap(s[0], s[1] - 1)
-
-    def scrolling_move_down(self) -> None:
-        if (s := self._scrolling()) is not None and s[0][s[1]].stk_blw and s[1] < len(s[0]) - 1:
-            self._scrolling_swap(s[0], s[1])
-
-    def _scrolling_resize(self, width: int) -> None:
-        if (s := self._scrolling()) is None or len(s[0]) < 2:
-            return
-        l, i = s
-        for w in l[col_start(l, i):col_end(l, i) + 1]:
-            w.swp = width
-        self._refresh()
-
-    def scrolling_resize_inc(self) -> None:
-        self._scrolling_resize(100)
-
-    def scrolling_resize_dec(self) -> None:
-        self._scrolling_resize(50)
-
-    def scrolling_to_column_left(self) -> None:
-        if (s := self._scrolling()) is None:
-            return
-        l, i = s
-        start = col_start(l, i)
-        if start == 0:
-            return
-        w = self._take_out(l, i)
-        l.insert(start, w)
-        l[start - 1].stk_blw = True
-        w.swp = l[start - 1].swp = 50
-        self._refresh()
-
-    def scrolling_to_column_right(self) -> None:
-        if (s := self._scrolling()) is None:
-            return
-        l, i = s
-        end = col_end(l, i)
-        if end == len(l) - 1:
-            return
-        w = self._take_out(l, i)
-        l.insert(end, w)
-        w.stk_blw = True
-        w.swp = l[end + 1].swp = 50
-        self._refresh()
+        n, at, length = w.stack
+        o = next((o for o in self.cur.tiled if o.stack[:2] == (n, (at + 1) % length)), None)
+        if o is not None and o is not w:
+            self._reset_focus(self.cur.tiled)
+            o.fc = True
+            self.active = o.w
+            self._refresh()
 
     """
     Pointer
@@ -1099,20 +1124,11 @@ class Core:
         elif mon is not None and mon != self.cr_mon and not self.overview:
             self.change_monitor(mon)
 
-    def scroll(self, up: bool) -> None:
-        """
-        Meta and the wheel
-        """
-        t = time.time()
-        if self.cur.layout == SCROLLING and t - self._last_scroll > .125:
-            self._last_scroll = t
-            self.scrolling_focus_left() if up else self.scrolling_focus_right()
-
     def button_press(self, button: int, alt: bool, x: float, y: float) -> bool:
         """
         While meta is pressed. Returns True if there is something to be done
         """
-        if self.organizer or self.overview or self.cur.fs or self.drag is not None:
+        if self.organizer or self.overview or self.cur.fs or self.drag is not None or self.on_wall():
             return False
         view = self.backend.view_at(x, y)
         ws = self.cur
@@ -1183,8 +1199,9 @@ class Core:
             if target is not None:
                 a, b = self.ws[d['ws']].tiled, self.ws[target[0]].tiled
                 i, j = a.index(w), b.index(target[1])
-                # Columns stay as they are
-                w.stk_blw, target[1].stk_blw = target[1].stk_blw, w.stk_blw
+                # The other one might be on a wall
+                o = target[1]
+                w.gi, w.gj, w.gw, w.gh, o.gi, o.gj, o.gw, o.gh = o.gi, o.gj, o.gw, o.gh, w.gi, w.gj, w.gw, w.gh
                 w.fs = target[1].fs = False
                 a[i], b[j] = target[1], w
                 self._reset_focus(a)
@@ -1256,18 +1273,25 @@ class Core:
             'cycle_layouts': self.cycle_layouts,
             'close_fluorite': self.backend.terminate,
             'toggle_organizer': self.toggle_organizer,
-            'scrolling_focus_left': self.scrolling_focus_left,
-            'scrolling_focus_right': self.scrolling_focus_right,
-            'scrolling_move_left': self.scrolling_move_left,
-            'scrolling_move_right': self.scrolling_move_right,
-            'scrolling_resize_inc': self.scrolling_resize_inc,
-            'scrolling_resize_dec': self.scrolling_resize_dec,
-            'scrolling_move_window_to_column_left': self.scrolling_to_column_left,
-            'scrolling_move_window_to_column_right': self.scrolling_to_column_right,
-            'scrolling_focus_up': self.scrolling_focus_up,
-            'scrolling_focus_down': self.scrolling_focus_down,
-            'scrolling_move_up': self.scrolling_move_up,
-            'scrolling_move_down': self.scrolling_move_down,
+            'scrolling_focus_left': lambda: self._wall_focus(-1, 0),
+            'scrolling_focus_right': lambda: self._wall_focus(1, 0),
+            'scrolling_focus_up': lambda: self._wall_focus(0, -1),
+            'scrolling_focus_down': lambda: self._wall_focus(0, 1),
+            'scrolling_move_left': lambda: self._wall_move(-1, 0),
+            'scrolling_move_right': lambda: self._wall_move(1, 0),
+            'scrolling_move_up': lambda: self._wall_move(0, -1),
+            'scrolling_move_down': lambda: self._wall_move(0, 1),
+            'scrolling_move_window_to_column_left': lambda: self._wall_move(-1, 0),
+            'scrolling_move_window_to_column_right': lambda: self._wall_move(1, 0),
+            'scrolling_resize_inc': lambda: self._wall_resize(1, 0),
+            'scrolling_resize_dec': lambda: self._wall_resize(-1, 0),
+            'scrolling_resize_taller': lambda: self._wall_resize(0, 1),
+            'scrolling_resize_shorter': lambda: self._wall_resize(0, -1),
+            'scrolling_zoom_in': lambda: self._wall_zoom(-1),
+            'scrolling_zoom_out': lambda: self._wall_zoom(1),
+            'scrolling_cycle_stack': self.cycle_stack,
+            'toggle_workspace_overview': self.toggle_workspace_overview,
+            'toggle_window_floating': self.toggle_window_floating,
             'toggle_overview': self.toggle_overview,
             'lock': self.backend.lock,
             'reload': self.backend.reload,
@@ -1298,7 +1322,7 @@ class Core:
         if kind == MODE:
             parsed = parse_mode(arg)
         elif kind in (WORKSPACE, LAYOUT):
-            if kind == LAYOUT and arg.lower() in LAYOUTS:
+            if kind == LAYOUT and arg.lower() in (*LAYOUTS, 'newm', 'grid'):
                 parsed = parse_layout(arg)
             else:
                 try:
@@ -1338,7 +1362,8 @@ class Core:
                 'layout': LAYOUTS[ws.layout],
             } for i, ws in enumerate(self.ws)],
             'scratchpads': [{'key': self.pad_names[k], 'shown': k == self.shown_pad, 'windows': len(pad)} for k, pad in self.pads.items()],
-            'fullscreen': self.cur.fs,
+            'fullscreen': self.cur.fs or (self.cur.layout == SCROLLING and self.cur.wall.fullscreen is not None),
+            'wall': {'i': self.cur.wall.i, 'j': self.cur.wall.j, 'size': self.cur.wall.size, 'overview': self.cur.wall.overview is not None} if self.cur.layout == SCROLLING else None,
             'organizer': self.organizer,
             'overview': self.overview,
             'floating_hidden': self.cur.floating_hidden,
