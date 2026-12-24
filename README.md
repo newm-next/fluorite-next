@@ -1,0 +1,86 @@
+# fluorite-next
+
+[Fluorite](https://github.com/L0Wigh/Fluorite) EVO 3 as a Wayland compositor, on top of [pywm](https://github.com/newm-next/pywm-next), with the eye candy of [newm](https://github.com/newm-next/newm-next).
+
+![Cascade](./screenshots/cascade.png)
+![Changing workspaces](./screenshots/camera.png)
+![Overview](./screenshots/overview.png)
+
+It reads the same `~/.config/fluorite/fluorite.conf` and `~/.Xresources` as the X11 version, so layouts, shortcuts, rules and colors are the ones you already have. The X11 version has [its own repository](https://github.com/L0Wigh/Fluorite), both can be installed.
+
+## Install
+
+```sh
+git clone https://github.com/newm-next/fluorite-next
+cd fluorite-next
+./install.sh             # again to update, "./install.sh uninstall" to remove it
+```
+
+Then choose *Fluorite (Wayland)* on the login screen, or run `fluorite-wayland` from a tty. Run within another session it opens in a window, which is good enough to have a look. pywm is taken from `../pywm-next` if it is there, from GitHub otherwise (`--pywm` for any other place).
+
+`fluorite-wayland --check` tells what is wrong with the configuration. The output of a session started by the login screen is in `~/.local/share/fluorite-wayland/session.log`.
+
+## What is there
+
+Everything of the X11 version: the five layouts (cascade, dwm, centered, stacked, scrolling), workspaces swapped between monitors, hot-plug, floating, fullscreen, swallowing, scratchpads on any key, organizer, moving / resizing / swapping with the mouse, urgent windows, bars reserving space, reload when saving, and `/tmp/fluorite.sock`.
+
+New ones:
+
+| | |
+|---|---|
+| Animations | with a curve (`snappy`, `jelly`, ..), can be interrupted at any time, moving windows are slightly squashed |
+| Windows | gradient borders which turn on focus, rounded corners, shadows, opacity, blur, blending while resizing |
+| Workspaces | the camera pulls back while changing them, the wallpaper moves along a bit less |
+| `toggle_overview` | all ten workspaces at once. Arrows and Return, or the mouse |
+| `lock` | built-in lock screen (PAM), optionally after some time without input |
+| `reload` | read the configuration again |
+| Touchpad | three fingers to the side: next workspace, or column of the scrolling layout. Up: overview |
+
+These are set in `~/.config/fluorite/wayland.conf`, see [wayland.conf](./wayland.conf) for all options. New actions only exist here: the X11 version ignores or rejects a `fluorite.conf` using them.
+
+## What replaces what
+
+| X11 | Wayland |
+|---|---|
+| `setxkbmap`, `xrandr`, `feh`, `.xinitrc` | `keyboard`, `output`, `wallpaper`, `autostart` in `wayland.conf` |
+| picom | built in |
+| xsecurelock | action `lock` |
+| dmenu | fuzzel, or dmenu itself by means of XWayland |
+| polybar | waybar, quickshell or any other bar with layer-shell |
+| `fluoritectl` | still works, `fluorite-msg` can do some more |
+
+Programs which only know X11 run with XWayland. Screenshots: `grim`, clipboard: `wl-copy`.
+
+## fluorite-msg and bars
+
+```sh
+fluorite-msg show_workspace 2       # any action, workspaces start at 0 as with fluoritectl
+fluorite-msg state                  # JSON: workspaces, layout, scratchpads, title, ..
+fluorite-msg subscribe              # the same, one line with every change
+fluorite-msg windows                # all windows, use their id with "focus" and "close"
+```
+
+Modules for waybar (`layout`, `scratchpads`, `workspace`, `title`):
+
+```json
+"custom/layout": { "exec": "fluorite-msg waybar layout", "return-type": "json" },
+"custom/scratchpads": { "exec": "fluorite-msg waybar scratchpads", "return-type": "json" }
+```
+
+## Differences
+
+- `tile_window` and `toggle_fullscreen` act on the window which has the keyboard, also if it is a floating one.
+- A floating window gets focused when it is the only one on a workspace.
+- Shortcuts with Meta and the wheel do not make a tiled window float.
+- If a swallowed terminal dies, the window it has opened stays.
+- Conky and other `fixed_windows` cannot choose their place on Wayland, they are in the upper right corner, below all windows.
+
+## Code
+
+| | |
+|---|---|
+| `core.py`, `model.py` | Fluorite itself, no Wayland in there. Compared with the X11 version by running random actions on both |
+| `compositor.py` | connects it to pywm |
+| `effects.py` | animations, borders, shadows, wallpaper, overview |
+| `conf.py`, `keymap.py` | configuration files, what is on which key |
+| `lock.py`, `ipc.py`, `ctl.py` | lock screen, socket, `fluorite-msg` |
