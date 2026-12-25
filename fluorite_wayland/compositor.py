@@ -250,7 +250,18 @@ class View(PyWMView):
         angle = c.border_angle + self._angle
         if self._focused and c.border_turn_time > 0:
             angle -= c.border_turn * (1. - min(1., since / c.border_turn_time))**3
+        angle += self.wm.border_loop_angle
         return colors + [angle % 360. if gradient is not None else 0.]
+
+    def get_light(self) -> float:
+        """
+        Strength of the reactive border, above 0 only for the focused window (or the one which has been a moment ago)
+        """
+        c = self.wm.wconf
+        if not c.border_reactive or self.wm.core.overview:
+            return 0.
+        on = min(1., (time.time() - self._focus_changed) / .2)
+        return c.border_reactive_strength * (on if self._focused else 1. - on)
 
     def _validate_widgets(self) -> None:
         c = self.wm.wconf
@@ -614,7 +625,7 @@ class Compositor(PyWM[View]):
             with self._awake:
                 left = self._awake_until - time.time()
                 if left <= 0. and not awake:
-                    self._awake.wait(1.)
+                    self._awake.wait(1. / 30. if self._is_border_looping() else 1.)
                     left = self._awake_until - time.time()
             try:
                 if left > 0. and not awake:
@@ -632,9 +643,62 @@ class Compositor(PyWM[View]):
                     self.damage()
                     self.damage_once()
                 self.locker.tick()
+                self._loop_border()
+                if self._light_pending:
+                    time.sleep(.008)
+                    self._light_pending = False
+                    self.damage_once()
             except Exception:
                 logger.exception("Unexpected")
                 time.sleep(.1)
+
+    """
+    The gradient of the focused window turning all the time: 30 times per second are enough, and nobody looks at it after a while
+    """
+    border_loop_angle = 0.
+    _border_looped = 0.
+    _idle_for = 0.
+
+    def _is_border_looping(self) -> bool:
+        c = self.wconf
+        return c.border_loop and isinstance(c.border_gradient, list) and self.theme.border_width > 0 and self._started and \
+            not self.locker.locked and self._idle_for < 120.
+
+    def _loop_border(self) -> None:
+        t = time.time()
+        if not self._is_border_looping() or t - self._border_looped < .03:
+            return
+        # After a break it carries on from where it has been
+        self.border_loop_angle = (self.border_loop_angle + 360. * min(.1, t - self._border_looped) / self.wconf.border_loop_time) % 360.
+        self._border_looped = t
+        v = self.core.active
+        border = v.border if v is not None else None
+        if border is not None and v.displayed.border > 0. and v.displayed.opacity > 0.:
+            border.damage(False)
+            self.damage_once()
+
+    """
+    Reactive border: Follows the cursor, which might report more often than there are frames
+    """
+    _light_updated = 0.
+    _light_pending = False
+
+    def _update_light(self) -> None:
+        if not self.wconf.border_reactive or self.locker.locked:
+            return
+        v = self.core.active
+        border = v.border if v is not None else None
+        if border is None or v.displayed.border <= 0. or not border.is_light_changing():
+            return
+        border.damage(False)
+        t = time.time()
+        if t - self._light_updated >= .008:
+            self._light_updated = t
+            self.damage_once()
+        elif not self._light_pending:
+            with self._awake:
+                self._light_pending = True
+                self._awake.notify()
 
     def _run_pending(self) -> None:
         t = time.time()
@@ -1354,6 +1418,7 @@ class Compositor(PyWM[View]):
         return bool(self._get_mod() & self.conf.meta)
 
     def on_motion(self, time_msec: int, delta_x: float, delta_y: float) -> bool:
+        self._update_light()
         if self.locker.locked or len(self.core.monitors) == 0:
             return False
         with self.mutex:
@@ -1476,6 +1541,7 @@ class Compositor(PyWM[View]):
         return False
 
     def on_idle(self, elapsed: float, idle_inhibited: bool) -> None:
+        self._idle_for = elapsed
         after = self.wconf.lock_after
         if after > 0 and elapsed >= after and not idle_inhibited and not self.locker.locked and not self._idle_locked:
             self._idle_locked = True

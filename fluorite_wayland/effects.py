@@ -208,11 +208,27 @@ class Animated:
 """
 Widgets around a window. They follow whatever the view displays in this very frame
 """
+# Space around a reactive border for its glow
+REACTIVE_MARGIN = 14.
+
 class Border(PyWMWidget):
     def __init__(self, wm: Compositor, output: Optional[PyWMOutput], view: View, *args: Any, **kwargs: Any) -> None:
         super().__init__(wm, output, *args, **kwargs)
         self.view = view
         self._params: Any = None
+        self._lit = False
+
+    def is_near(self, x: float, y: float) -> bool:
+        """
+        Close enough for a reactive border to light up
+        """
+        bx, by, w, h = self.view.displayed.box
+        dx, dy = max(bx - x, x - bx - w), max(by - y, y - by - h)
+        d = math.hypot(max(dx, 0.), max(dy, 0.)) if max(dx, dy) > 0. else -max(dx, dy)
+        return d < self.wm.wconf.border_reactive_distance
+
+    def is_light_changing(self) -> bool:
+        return self._lit or self.is_near(*self.wm.cursor_pos)
 
     def process(self) -> PyWMWidgetDownstreamState:
         t = self.view.displayed
@@ -220,10 +236,21 @@ class Border(PyWMWidget):
             return PyWMWidgetDownstreamState(opacity=0.)
         scale = self.wm.scale_at(t.box)
         params = [*self.view.get_border_colors(), (t.radius + t.border if t.radius > 0. else 0.) * scale, t.border * scale]
+        name, box = "rounded_corners_border", t.box
+        strength = self.view.get_light()
+        if strength > 0.:
+            x, y = self.wm.cursor_pos
+            self._lit = self.is_near(x, y)
+            m = REACTIVE_MARGIN
+            name, box = "reactive_border", (box[0] - m, box[1] - m, box[2] + 2 * m, box[3] + 2 * m)
+            light = [(x - box[0]) * scale, (y - box[1]) * scale] if self._lit else [-1e5, -1e5]
+            params += [m * scale, *light, self.wm.wconf.border_reactive_distance * scale, strength]
+        else:
+            self._lit = False
         if params != self._params:
             self._params = params
-            self.set_primitive("rounded_corners_border", [], params)
-        return PyWMWidgetDownstreamState(t.z + .2, t.box, opacity=t.opacity * t.border_opacity * self.wm.fade, workspace=t.clip, lock_enabled=False)
+            self.set_primitive(name, [], params)
+        return PyWMWidgetDownstreamState(t.z + .2, box, opacity=t.opacity * t.border_opacity * self.wm.fade, workspace=t.clip, lock_enabled=False)
 
 
 class Shadow(PyWMWidget):

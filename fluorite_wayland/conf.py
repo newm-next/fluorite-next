@@ -411,6 +411,13 @@ class WaylandConfig:
         self.border_angle = b.get_float('angle', 45)
         self.border_turn = b.get_float('turn', 180)
         self.border_turn_time = b.get_float('turn_time', .8)
+        # Lights up where the cursor gets close
+        self.border_reactive = b.get_bool('reactive', False)
+        self.border_reactive_distance = max(1., b.get_float('reactive_distance', 200))
+        self.border_reactive_strength = max(0., b.get_float('reactive_strength', 1))
+        # All the time, seconds for a whole turn
+        self.border_loop = b.get_bool('loop', False)
+        self.border_loop_time = max(.5, abs(b.get_float('loop_time', 6))) * (-1. if b.get_float('loop_time', 6) < 0 else 1.)
 
         s = section('shadow')
         self.shadow_enabled = s.get_bool('enabled', True)

@@ -29,7 +29,7 @@ New ones:
 | | |
 |---|---|
 | Animations | with a curve (`snappy`, `jelly`, ..), can be interrupted at any time, moving windows are slightly squashed |
-| Windows | gradient borders which turn on focus, rounded corners, shadows, opacity, blur, blending while resizing |
+| Windows | gradient borders which turn, or [light up next to the cursor](#borders), rounded corners, shadows, opacity, blur, blending while resizing |
 | Workspaces | the camera pulls back while changing them, the wallpaper moves along a bit less |
 | `toggle_overview` | all ten workspaces at once. Arrows and Return, or the mouse |
 | `lock` | built-in lock screen (PAM), optionally after some time without input |
@@ -38,6 +38,32 @@ New ones:
 | Touchpad | three fingers to the side: next workspace. Up: overview. The scrolling layout has its own gestures |
 
 These are set in `~/.config/fluorite/wayland.conf`, see [wayland.conf](./wayland.conf) for all options. New actions only exist here: the X11 version ignores or rejects a `fluorite.conf` using them.
+
+## Borders
+
+The gradient of the focused window turns by half when it gets the focus. Two more effects are off by default, and work on their own or together:
+
+| `loop` | `reactive` |
+|---|---|
+| ![The gradient turns around the window](./screenshots/border-loop.gif) | ![The border lights up next to the cursor](./screenshots/border-reactive.gif) |
+| It turns all the time | The border lights up where the cursor gets close to it |
+
+In `~/.config/fluorite/wayland.conf`, applied as soon as it is saved:
+
+```
+border {
+	gradient	= { "accent", "color5" }
+	loop		= true
+	loop_time	= 6					# seconds for a whole turn, below 0 the other way round
+	reactive	= true
+	reactive_distance	= 200		# pixels from which on it lights up
+	reactive_strength	= 1			# 0.5 is subtle, 2 a lot
+}
+```
+
+`loop` needs a `gradient`, `reactive` works with a plain color (`focused`) as well. `turn = 0` keeps the gradient still when the focus changes.
+
+Only the border is drawn again: about 30 times per second for `loop`, which pauses after two minutes without any input and while the screen is locked, and only while the cursor moves close to it for `reactive`. An existing `wayland.conf` does not have these lines yet, just add them to its `border`.
 
 ## Scrolling layout: newm in a workspace
 
