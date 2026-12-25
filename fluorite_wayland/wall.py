@@ -348,13 +348,20 @@ class Wall:
     """
     On the screen
     """
-    def area(self, m: Monitor) -> Rect:
-        if self.fullscreen is not None and self.overview is None:
+    def area(self, m: Monitor, t: Theme) -> Rect:
+        """
+        Where the tiles are. Each of them has got inner_gaps to its right and below, those of the last ones are not part of the screen
+        """
+        if self.is_full():
             return m.x, m.y, m.w, m.h
-        return m.x + m.sl, m.y + m.st, m.w - m.sl - m.sr, m.h - m.st - m.sb
+        g, igp = t.outer_gaps, t.inner_gaps
+        return m.x + m.sl + g, m.y + m.st + g, max(1, m.w - m.sl - m.sr - 2 * g + igp), max(1, m.h - m.st - m.sb - 2 * g + igp)
+
+    def is_full(self) -> bool:
+        return self.fullscreen is not None and self.overview is None
 
     def arrange(self, m: Monitor, t: Theme) -> list[Window]:
-        x0, y0, width, height = self.area(m)
+        x0, y0, width, height = self.area(m, t)
         self.width, self.height = width, height
         for w in self.ws.tiled:
             if w.gi is None:
@@ -363,12 +370,11 @@ class Wall:
         if not self.live:
             self.settle()
 
-        full = self.fullscreen is not None and self.overview is None
-        padding = 0. if full else t.wall_padding
+        full = self.is_full()
+        gap = 0 if full else t.inner_gaps
         border = 0 if full else t.border_width
         origin = self.size_origin if self.size_origin is not None else self.size
         s = origin / self.size
-        pad, pad_origin = padding / max(1., self.size / 2), padding / max(1., origin / 2)
         ratio = width / height
 
         for w in self.ws.tiled:
@@ -378,10 +384,10 @@ class Wall:
             if n > 1 and not full:
                 i, j = i + .05 * at / (n - 1), j + .05 * ratio * at / (n - 1)
                 gw, gh, wo, ho = gw - .05, gh - .05 * ratio, wo - .05, ho - .05 * ratio
-            w.box = (x0 + (i - self.i) * width / self.size + pad, y0 + (j - self.j) * height / self.size + pad,
-                     max(1., gw * width / self.size - 2 * pad), max(1., gh * height / self.size - 2 * pad))
-            w.ww = max(1, round(wo * width / origin - 2 * pad_origin) - 2 * border)
-            w.wh = max(1, round(ho * height / origin - 2 * pad_origin) - 2 * border)
+            w.box = (x0 + (i - self.i) * width / self.size, y0 + (j - self.j) * height / self.size,
+                     max(1., gw * width / self.size - gap * s), max(1., gh * height / self.size - gap * s))
+            w.ww = max(1, round(wo * width / origin - gap) - 2 * border)
+            w.wh = max(1, round(ho * height / origin - gap) - 2 * border)
             w.wx, w.wy = round(w.box[0]), round(w.box[1])
             w.scale = s
 

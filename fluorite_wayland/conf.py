@@ -333,9 +333,6 @@ class Theme:
         self.stack_offset = int(l.get_float('stack_offset', 5))
         self.default_master_offset = int(l.get_float('default_master_offset', 0))
 
-        s = section('scrolling')
-        self.wall_padding = max(0., s.get_float('padding', 6))
-
     def color(self, value: Any, default: str) -> str:
         if value is None:
             return default
@@ -380,6 +377,14 @@ class WaylandConfig:
             for key in ('width', 'height', 'mHz', 'pos_x', 'pos_y'):
                 if o.get(key) is not None:
                     output[key] = int(o.get_float(key, 0))
+            # Clockwise, the protocol counts the other way round
+            rotate = o.get_float('rotate', 0)
+            if rotate in (0, 90, 180, 270):
+                output['transform'] = int(-rotate // 90 % 4)
+            else:
+                logger.warning("output %s: rotate has to be 0, 90, 180 or 270", o.title)
+            if not o.get_bool('enabled', True):
+                output['enabled'] = False
             self.outputs += [output]
 
         a = section('animation')

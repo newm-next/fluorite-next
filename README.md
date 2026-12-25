@@ -41,7 +41,7 @@ These are set in `~/.config/fluorite/wayland.conf`, see [wayland.conf](./wayland
 
 ## Scrolling layout: newm in a workspace
 
-This is [newm](https://github.com/newm-next/newm-next), with one wall per workspace. Windows are on tiles of a wall which goes on in all directions, the screen shows 2 x 2 of them at first. A single window is in the center. New ones go right of the others, then below, then onto a free tile, then next to the focused window. Placement, focus, zoom, overview and fullscreen follow its code, and so do the gestures with their inertia, snapping and throwing.
+This is [newm](https://github.com/newm-next/newm-next), with one wall per workspace. Windows are on tiles of a wall which goes on in all directions, the screen shows 2 x 2 of them at first. Windows keep `inner_gaps` between them and `outer_gaps` to the edge of the screen, as with the other layouts. A single window is in the center. New ones go right of the others, then below, then onto a free tile, then next to the focused window. Placement, focus, zoom, overview and fullscreen follow its code, and so do the gestures with their inertia, snapping and throwing.
 
 | Touchpad | |
 |---|---|
@@ -79,6 +79,8 @@ This is [newm](https://github.com/newm-next/newm-next), with one wall per worksp
 | dmenu | fuzzel, or dmenu itself by means of XWayland |
 | polybar | waybar, quickshell or any other bar with layer-shell |
 | `fluoritectl` | still works, `fluorite-msg` can do some more |
+
+Screens are configured in `wayland.conf` and changed as soon as it is saved: `output "HDMI-A-1" { rotate = 90 }` turns one clockwise, `{ enabled = false }` turns it off as if it was unplugged, unless there is no other one.
 
 Programs which only know X11 run with XWayland. Screenshots: `grim`, clipboard: `wl-copy`.
 

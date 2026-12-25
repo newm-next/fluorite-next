@@ -348,7 +348,7 @@ class MoveResize(Overlay):
             x.fc = False
         new.tiled.append(w)
         wall = new.wall
-        x0, y0, width, height = wall.area(core.monitors[to])
+        x0, y0, width, height = wall.area(core.monitors[to], core.theme)
         w.gw = float(max(1, min(round(wall.size), round(w.box[2] * wall.size / width))))
         w.gh = float(max(1, min(round(wall.size), round(w.box[3] * wall.size / height))))
         i, j = wall.i + (cx - x0) * wall.size / width - w.gw / 2, wall.j + (cy - y0) * wall.size / height - w.gh / 2
